@@ -45,11 +45,68 @@ function loadScript(src) {
  * fewer frames per second lets the sensor expose longer, so night pictures are brighter and less grainy.
  * Then asks for continuous autofocus / exposure / white balance where the camera supports it.
  */
+const CAM_KEY = 'cnw.cameraId';
+const QUALITY = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 10, max: 15 } };
+
+async function getStream(video_c) {
+  try { return await navigator.mediaDevices.getUserMedia({ video: video_c, audio: true }); }
+  catch { return await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false }); }
+}
+
+/** True if the stream is live and delivers a real picture within a few seconds.
+ *  Some phones (e.g. LineageOS on a OnePlus 5T) list a back camera that ends at once. */
+async function streamWorks(stream) {
+  const track = stream.getVideoTracks()[0];
+  if (!track || track.readyState !== 'live') return false;
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.srcObject = stream;
+  try { await v.play(); } catch { return false; }
+  const ok = await new Promise((res) => {
+    const t0 = performance.now();
+    const check = () => {
+      if (track.readyState !== 'live') return res(false);
+      if (v.videoWidth > 16) return res(true);
+      if (performance.now() - t0 > 3000) return res(false);
+      setTimeout(check, 100);
+    };
+    check();
+  });
+  v.srcObject = null;
+  return ok;
+}
+
+async function pickStream() {
+  // 1. The camera that worked last time, 2. the browser's default back camera,
+  // 3. every back camera in turn (lowest number first, usually the main lens).
+  const saved = localStorage.getItem(CAM_KEY);
+  const attempts = [];
+  if (saved) attempts.push({ deviceId: { exact: saved }, ...QUALITY });
+  attempts.push({ facingMode: 'environment', ...QUALITY });
+  let listed = false;
+  for (let i = 0; i < attempts.length; i++) {
+    let stream;
+    try { stream = await getStream(attempts[i]); } catch { stream = null; }
+    if (stream && await streamWorks(stream)) {
+      const id = stream.getVideoTracks()[0].getSettings().deviceId;
+      if (id) localStorage.setItem(CAM_KEY, id);
+      return stream;
+    }
+    stream?.getTracks().forEach((t) => t.stop());
+    if (!listed && i === attempts.length - 1) {
+      listed = true;
+      const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+      const back = cams.filter((d) => !/front|user/i.test(d.label));
+      back.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+      for (const d of [...back, ...cams.filter((d) => !back.includes(d))]) {
+        attempts.push({ deviceId: { exact: d.deviceId }, ...QUALITY });
+      }
+    }
+  }
+  throw new Error('No working camera found');
+}
+
 export async function openCamera(video) {
-  let stream;
-  const video_c = { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 10, max: 15 } };
-  try { stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: true }); }
-  catch { stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false }); }
+  const stream = await pickStream();
   const track = stream.getVideoTracks()[0];
   const caps = track.getCapabilities?.() || {};
   const advanced = {};
