@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f1a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Cat Night Watch</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="home" hidden>
+    <header class="hero">
+      <div class="moon" aria-hidden="true">🌙</div>
+      <h1>Cat Night Watch</h1>
+      <p class="muted">Find out what she gets up to while you sleep.</p>
+    </header>
+    <a class="btn primary wide" href="#/setup">Set up tonight’s watch</a>
+    <section class="card">
+      <h2>Past nights</h2>
+      <ul class="nights" id="nights"></ul>
+      <p class="muted small" id="storage"></p>
+    </section>
+    <p class="muted small center">Pictures and clips stay on this phone. Nothing is uploaded.</p>
+  </main>
+
+  <main id="setup" hidden>
+    <a href="#/" class="back">‹ Back</a>
+    <h1>Set up the phone</h1>
+    <div class="preview"><video id="cam" playsinline muted autoplay class="bright"></video></div>
+    <p id="camerr" class="note" hidden></p>
+    <div class="row light-row">
+      <span class="small muted">Light</span>
+      <meter id="light" min="0" max="120" low="22" optimum="80" value="0"></meter>
+    </div>
+    <p id="darkwarn" class="note" hidden>It’s quite dark, and the camera can barely see. A night light or a light left on in the hallway will help a lot.</p>
+    <ol class="tips">
+      <li><strong>Plug the phone in.</strong> Watching all night uses a lot of battery.</li>
+      <li><strong>Prop it up</strong> so the view covers where she likes to roam, like the floor, the sofa or her food bowl.</li>
+      <li><strong>Leave this page open</strong> in front. The screen goes black but stays on.</li>
+      <li>Turn the phone to <strong>silent/Do Not Disturb</strong> so notifications don’t interrupt it.</li>
+    </ol>
+    <button class="btn primary wide" id="go">Start watching</button>
+  </main>
+
+  <main id="watching" hidden>
+    <div id="w-dim">
+      <div id="w-clock"></div>
+      <div id="w-count">Watching…</div>
+      <div id="w-awake" class="small" hidden>Screen may lock, so set Auto-Lock to Never</div>
+    </div>
+    <div id="w-controls" hidden>
+      <button class="btn" id="w-peek">Peek at camera</button>
+      <button class="btn primary" id="w-stop">Stop &amp; see recap</button>
+    </div>
+  </main>
+
+  <main id="report" hidden></main>
+
+  <dialog id="player">
+    <div class="row between"><span class="player-label small muted"></span><button class="btn close">Close</button></div>
+    <video playsinline controls class="bright"></video>
+  </dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
