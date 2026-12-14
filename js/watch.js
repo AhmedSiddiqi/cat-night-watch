@@ -4,9 +4,13 @@ import * as db from './store.js';
 
 const AW = 160, AH = 120;            // analysis resolution
 const TICK_MS = 500;
-const MIN_RATIO = 0.004;             // share of pixels that must change to count as movement
+const MIN_RATIO = 0.002;             // share of pixels that must change to count as movement (a cat across the room is small)
 const EVENT_EVERY_MS = 10e3;         // at most one logged sighting per 10 s while she keeps moving
-const CLIP_MS = 8e3;
+const CLIP_MS = 8e3;                 // a "clip" is a burst of photos, not a video: recording video crashed Chrome on older phones
+const BURST_EVERY_MS = 500;
+const BURST_WIDTH = 960;
+const SNAP_MAX_WIDTH = 1920;         // snapshots keep the camera's full clarity
+const DETECT_W = 320, DETECT_H = 240; // the recogniser looks at a small copy, which is lighter on the graphics chip
 const CLIP_COOLDOWN_MS = 20e3;
 const MAX_SNAPS = 300, MAX_CLIPS = 60;
 const SOUND_EVERY_MS = 15e3;
@@ -36,20 +40,32 @@ function loadScript(src) {
   });
 }
 
-function pickMime() {
-  const opts = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
-  return opts.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
-}
-
+/**
+ * Opens the back camera at the highest resolution it offers (up to 1080p), at a low frame rate:
+ * fewer frames per second lets the sensor expose longer, so night pictures are brighter and less grainy.
+ * Then asks for continuous autofocus / exposure / white balance where the camera supports it.
+ */
 export async function openCamera(video) {
   let stream;
-  const video_c = { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } };
+  const video_c = { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 10, max: 15 } };
   try { stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: true }); }
   catch { stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false }); }
+  const track = stream.getVideoTracks()[0];
+  const caps = track.getCapabilities?.() || {};
+  const advanced = {};
+  if (caps.focusMode?.includes('continuous')) advanced.focusMode = 'continuous';
+  if (caps.exposureMode?.includes('continuous')) advanced.exposureMode = 'continuous';
+  if (caps.whiteBalanceMode?.includes('continuous')) advanced.whiteBalanceMode = 'continuous';
+  if (Object.keys(advanced).length) { try { await track.applyConstraints({ advanced: [advanced] }); } catch {} }
   video.srcObject = stream;
   video.muted = true; video.playsInline = true;
   await video.play();
   return stream;
+}
+
+export function cameraInfo(stream) {
+  const s = stream?.getVideoTracks()[0]?.getSettings?.() || {};
+  return { width: s.width, height: s.height, frameRate: s.frameRate, focusMode: s.focusMode };
 }
 
 /** Brightness of the current camera view, 0–255. */
@@ -77,11 +93,12 @@ export class NightWatch {
     this.counts = { sightings: 0, cat: 0, clips: 0, snaps: 0, sounds: 0 };
     this.lastEvent = 0; this.lastClipEnd = 0; this.lastSound = 0; this.lastDetect = 0; this.lastCat = false;
     this.recording = false; this.hiddenAt = null;
-    this.mime = pickMime();
+    this.detCanvas = document.createElement('canvas'); this.detCanvas.width = DETECT_W; this.detCanvas.height = DETECT_H;
+    this.detCtx = this.detCanvas.getContext('2d');
   }
 
   async start() {
-    this.night = { start: Date.now(), end: null, mime: this.mime };
+    this.night = { start: Date.now(), end: null, camera: cameraInfo(this.stream) };
     this.night.id = await db.addNight(this.night);
     await this.saveStill();
     this.detector = await Promise.race([loadDetector(), new Promise((r) => setTimeout(() => r(null), 20e3))]);
@@ -100,7 +117,8 @@ export class NightWatch {
   async stop() {
     clearInterval(this.timer); clearInterval(this.stillTimer);
     document.removeEventListener('visibilitychange', this.onVis);
-    if (this.rec?.state === 'recording') { this.rec.stop(); await new Promise((r) => setTimeout(r, 300)); }
+    this.stopped = true;
+    if (this.burstDone) await this.burstDone;
     this.audioCtx?.close();
     try { await this.wakeLock?.release(); } catch {}
     this.stream.getTracks().forEach((t) => t.stop());
@@ -176,13 +194,16 @@ export class NightWatch {
     if (!prev) return;
     const m = diffFrames(prev, cur, AW, AH);
     if (m.lightChange || m.ratio < MIN_RATIO) return;
+    // Grainy night-time sensor noise: a few changed pixels scattered over most of the frame, not one moving shape.
+    if (m.ratio < 0.01 && m.bbox.w * m.bbox.h > AW * AH * 0.5) return;
     if (now - this.lastEvent < EVENT_EVERY_MS) return;
 
     let cat = null;
     if (this.detector && now - this.lastDetect > 1500) {
       this.lastDetect = now;
       try {
-        const preds = await this.detector.detect(this.video, 5, 0.35);
+        this.detCtx.drawImage(this.video, 0, 0, DETECT_W, DETECT_H);
+        const preds = await this.detector.detect(this.detCanvas, 5, 0.35);
         cat = preds.some((p) => p.class === 'cat' || p.class === 'dog');
       } catch { cat = null; }
     }
@@ -192,34 +213,38 @@ export class NightWatch {
 
     const ev = { nightId: this.night.id, t: now, kind: 'motion', cat, ratio: +m.ratio.toFixed(4), cx: m.cx / AW, cy: m.cy / AH };
     if (this.counts.snaps < MAX_SNAPS) {
-      const snap = await grab(this.video, 480);
+      const snap = await grab(this.video, Math.min(SNAP_MAX_WIDTH, this.video.videoWidth || 640), 0.85);
       if (snap) { ev.snapId = await db.addMedia(this.night.id, 'snap', snap); this.counts.snaps++; }
     }
     const worthClip = cat === true || !this.detector;
-    if (worthClip && !this.recording && this.counts.clips < MAX_CLIPS && now - this.lastClipEnd > CLIP_COOLDOWN_MS && window.MediaRecorder) {
-      ev.clipId = await this.recordClip();
+    if (worthClip && !this.recording && this.counts.clips < MAX_CLIPS && now - this.lastClipEnd > CLIP_COOLDOWN_MS) {
+      ev.clipId = await this.captureBurst();
     }
     await db.addEvent(ev);
     this.onUpdate(this.status());
   }
 
-  /** Reserves a media id now, fills it in when the 8 s clip finishes. */
-  async recordClip() {
+  /**
+   * Reserves a media id now and fills it in once the burst is done: a photo every 0.5 s for 8 s,
+   * played back later as a flipbook.
+   */
+  async captureBurst() {
     this.recording = true;
-    const id = await db.addMedia(this.night.id, 'clip', null);
-    const chunks = [];
-    try {
-      this.rec = new MediaRecorder(this.stream, { ...(this.mime && { mimeType: this.mime }), videoBitsPerSecond: 600e3 });
-    } catch { this.recording = false; return undefined; }
-    this.rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-    this.rec.onstop = async () => {
-      const blob = new Blob(chunks, { type: this.rec.mimeType || this.mime || 'video/webm' });
-      await db.putMedia({ id, nightId: this.night.id, type: 'clip', blob });
-      this.recording = false; this.lastClipEnd = Date.now();
-    };
-    this.rec.start();
     this.counts.clips++;
-    setTimeout(() => this.rec?.state === 'recording' && this.rec.stop(), CLIP_MS);
+    const id = await db.addMedia(this.night.id, 'burst', null);
+    this.burstDone = (async () => {
+      const frames = [];
+      const end = Date.now() + CLIP_MS;
+      while (Date.now() < end && !this.stopped) {
+        if (document.visibilityState === 'visible') {
+          const f = await grab(this.video, Math.min(BURST_WIDTH, this.video.videoWidth || 640), 0.75);
+          if (f) frames.push(f);
+        }
+        await new Promise((r) => setTimeout(r, BURST_EVERY_MS));
+      }
+      await db.putMedia({ id, nightId: this.night.id, type: 'burst', frames, interval: BURST_EVERY_MS });
+      this.recording = false; this.lastClipEnd = Date.now(); this.burstDone = null;
+    })();
     return id;
   }
 }

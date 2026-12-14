@@ -172,22 +172,40 @@ function evHTML(e) {
 async function playClips(ids) {
   const dlg = document.getElementById('player');
   const video = dlg.querySelector('video');
+  const flip = dlg.querySelector('.flip');
   const label = dlg.querySelector('.player-label');
-  let i = 0;
+  let i = 0, flipTimer = null, closed = false;
+  const stopFlip = () => { clearTimeout(flipTimer); flipTimer = null; };
   const next = async () => {
-    while (i < ids.length) {
+    stopFlip();
+    while (i < ids.length && !closed) {
       const m = await db.getMedia(ids[i++]);
-      if (m?.blob) {
-        label.textContent = ids.length > 1 ? `Clip ${i} of ${ids.length}` : '';
+      label.textContent = ids.length > 1 ? `Clip ${i} of ${ids.length}` : '';
+      if (m?.frames?.length) {            // photo burst: play as a flipbook
+        video.hidden = true; flip.hidden = false;
+        const srcs = m.frames.map(objURL);
+        let f = 0;
+        const step = () => {
+          if (closed) return;
+          if (f >= srcs.length) { next(); return; }
+          flip.src = srcs[f++];
+          flipTimer = setTimeout(step, m.interval || 500);
+        };
+        step();
+        return;
+      }
+      if (m?.blob) {                      // video clip from older versions
+        flip.hidden = true; video.hidden = false;
         video.src = objURL(m.blob);
         try { await video.play(); } catch {}
         return;
       }
     }
-    dlg.close();
+    if (!closed) dlg.close();
   };
   video.onended = next;
-  dlg.querySelector('.close').onclick = () => { video.pause(); dlg.close(); };
+  dlg.onclose = () => { closed = true; stopFlip(); video.pause(); };
+  dlg.querySelector('.close').onclick = () => dlg.close();
   dlg.showModal();
   await next();
 }

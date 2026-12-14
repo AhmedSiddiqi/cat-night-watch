@@ -1,5 +1,5 @@
 import * as db from './store.js';
-import { NightWatch, openCamera, brightness, loadDetector, DARK_LUMA } from './watch.js';
+import { NightWatch, openCamera, cameraInfo, brightness, loadDetector, DARK_LUMA } from './watch.js';
 import { renderReport, nightLine, releaseURLs } from './report.js';
 
 const $ = (s) => document.querySelector(s);
@@ -38,12 +38,21 @@ async function home() {
 
 async function setup() {
   show('setup');
-  loadDetector(); // start downloading the recogniser while they position the phone
-  const video = $('#cam'), meter = $('#light'), warn = $('#darkwarn'), btn = $('#go');
+  const video = $('#cam'), meter = $('#light'), warn = $('#darkwarn'), btn = $('#go'), status = $('#setupstatus');
   btn.disabled = true;
   try {
-    if (!stream) stream = await openCamera(video);
+    if (!stream) {
+      // Get the recogniser ready first, so its heavy start-up doesn't overlap the camera starting.
+      status.textContent = 'Getting the cat recogniser ready…';
+      await Promise.race([loadDetector(), new Promise((r) => setTimeout(r, 20e3))]);
+      if (location.hash !== '#/setup') return;
+      status.textContent = 'Starting the camera…';
+      stream = await openCamera(video);
+    }
+    const ci = cameraInfo(stream);
+    status.textContent = ci.width ? `Camera: ${ci.width}×${ci.height}${ci.frameRate ? ` at ${Math.round(ci.frameRate)} fps` : ''}` : '';
   } catch (e) {
+    status.textContent = '';
     $('#camerr').hidden = false;
     $('#camerr').textContent = 'Couldn’t open the camera. Allow camera access for this site in your browser settings, then try again.';
     return;
@@ -59,6 +68,7 @@ async function setup() {
 }
 
 async function startNight() {
+  if (!stream || watch) return; // camera not ready yet, or already watching
   clearInterval(lightTimer);
   $('#go').disabled = true;
   $('#go').textContent = 'Starting…';
