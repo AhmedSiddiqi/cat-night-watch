@@ -194,7 +194,7 @@ async function playClips(ids) {
         step();
         return;
       }
-      if (m?.blob) {                      // video clip from older versions
+      if (m?.blob) {                      // video clip
         flip.hidden = true; video.hidden = false;
         video.src = objURL(m.blob);
         try { await video.play(); } catch {}

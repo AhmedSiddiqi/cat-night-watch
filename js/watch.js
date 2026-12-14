@@ -6,8 +6,21 @@ const AW = 160, AH = 120;            // analysis resolution
 const TICK_MS = 500;
 const MIN_RATIO = 0.002;             // share of pixels that must change to count as movement (a cat across the room is small)
 const EVENT_EVERY_MS = 10e3;         // at most one logged sighting per 10 s while she keeps moving
-const CLIP_MS = 8e3;                 // a "clip" is a burst of photos, not a video: recording video crashed Chrome on older phones
+const CLIP_MS = 8e3;                 // clips are real video where the phone handles it; otherwise a burst of photos
+const CLIP_BPS = 2.5e6;              // ~2.5 MB per 8 s clip
 const BURST_EVERY_MS = 500;
+// Recording video froze Chrome on some older phones (OxygenOS 10). If a recording was
+// still running when the page last died, assume that happened and use photo bursts.
+const REC_FLAG = 'cnw.recordingClip', NO_VIDEO = 'cnw.noVideo';
+if (localStorage.getItem(REC_FLAG)) { localStorage.setItem(NO_VIDEO, '1'); localStorage.removeItem(REC_FLAG); }
+
+export function pickVideoMime(withAudio) {
+  if (typeof MediaRecorder === 'undefined' || localStorage.getItem(NO_VIDEO)) return null;
+  const opts = withAudio
+    ? ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm']
+    : ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
+  return opts.find((t) => MediaRecorder.isTypeSupported(t)) || null;
+}
 const BURST_WIDTH = 960;
 const SNAP_MAX_WIDTH = 1920;         // snapshots keep the camera's full clarity
 const DETECT_W = 320, DETECT_H = 240; // the recogniser looks at a small copy, which is lighter on the graphics chip
@@ -175,6 +188,7 @@ export class NightWatch {
     clearInterval(this.timer); clearInterval(this.stillTimer);
     document.removeEventListener('visibilitychange', this.onVis);
     this.stopped = true;
+    try { if (this.recorder?.state === 'recording') this.recorder.stop(); } catch {}
     if (this.burstDone) await this.burstDone;
     this.audioCtx?.close();
     try { await this.wakeLock?.release(); } catch {}
@@ -275,10 +289,43 @@ export class NightWatch {
     }
     const worthClip = cat === true || !this.detector;
     if (worthClip && !this.recording && this.counts.clips < MAX_CLIPS && now - this.lastClipEnd > CLIP_COOLDOWN_MS) {
-      ev.clipId = await this.captureBurst();
+      ev.clipId = this.videoMime !== null && (this.videoMime ??= pickVideoMime(this.stream.getAudioTracks().length > 0))
+        ? await this.captureVideo()
+        : await this.captureBurst();
     }
     await db.addEvent(ev);
     this.onUpdate(this.status());
+  }
+
+  /**
+   * Records an 8 s video clip (with sound when the mic is on). Reserves a media id now and fills it
+   * in when the recording ends. If the recorder misbehaves, the rest of the night uses photo bursts.
+   */
+  async captureVideo() {
+    this.recording = true;
+    this.counts.clips++;
+    const id = await db.addMedia(this.night.id, 'clip', null);
+    const mime = this.videoMime;
+    this.burstDone = (async () => {
+      const chunks = [];
+      let ok = false;
+      try {
+        localStorage.setItem(REC_FLAG, '1');
+        const rec = this.recorder = new MediaRecorder(this.stream, { mimeType: mime, videoBitsPerSecond: CLIP_BPS });
+        rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+        const stopped = new Promise((r) => { rec.onstop = r; rec.onerror = r; });
+        rec.start(1000);
+        await Promise.race([stopped, new Promise((r) => setTimeout(r, CLIP_MS))]);
+        if (rec.state === 'recording') rec.stop();
+        ok = await Promise.race([stopped.then(() => true), new Promise((r) => setTimeout(() => r(false), 5000))]);
+      } catch (e) { console.error(e); }
+      localStorage.removeItem(REC_FLAG);
+      this.recorder = null;
+      if (!ok || !chunks.length) this.videoMime = null;   // fall back to photo bursts from now on
+      await db.putMedia({ id, nightId: this.night.id, type: 'clip', blob: chunks.length ? new Blob(chunks, { type: mime }) : null });
+      this.recording = false; this.lastClipEnd = Date.now(); this.burstDone = null;
+    })();
+    return id;
   }
 
   /**
